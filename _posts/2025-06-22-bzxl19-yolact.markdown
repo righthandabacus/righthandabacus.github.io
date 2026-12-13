@@ -1,0 +1,808 @@
+---
+layout: post
+title: "Bolya et al (2019) YOLACT"
+date: 2025-06-22
+category: paper
+tags: code
+bibtex:
+  type: inproceedings
+  title: "YOLACT: Real-time Instance Segmentation"
+  author: "Daniel Bolya and Chong Zhou and Fanyi Xiao and Yong Jae Lee"
+  booktitle: "Proc. ICCV"
+  year: 2019
+  arxiv: 1904.02689
+  github: https://github.com/dbolya/yolact
+---
+
+This paper introduces the YOLACT model for instance segmentation. It is a fully-convolutional model that can run at 33.5 fps with 29.8 mAP on MS COCO dataset. The speed is achieved by amortizing the mask computation cost to all objects. It predicts a small set of image-wide prototype masks, then represents each detected object with coefficients that combine those prototypes into an object mask. The segmentation accuracy is not the highest, but it provides a good trade-off between speed and accuracy.
+
+## Comparison with Mask R-CNN
+Instance segmentation produces three things for each object: A bounding box, a pixel mask, and a category classification. An object detection model already predicts categories and boxes. A segmentation model predicts masks on top of the object detection model.
+
+The standard model for instance segmentation is Mask-RCNN. It is a 2-stage approach in which the first stage is a region proposal network (RPN) that generates region-of-interest (ROI) proposals, and the second stage is a classifier that classifies each proposal separately. One-stage models will generate the mask directly. However, one-stage models still require non-trival computations such as repooling or mask voting. Making one-stage models not necessarily faster than two-stage models.
+
+A one-stage object detector produces class and box coefficients for each anchor. Two-stage models have a localization step (RoI-Align) that preserves the spatial coherence, allowing the mask to be a conv layer output. YOLACT is a one-stage model in this sense since it has no repooling and the localization step that produces the mask does not depend on class and box detection. It considers instance segmentation as two parallel tasks, as illustrated in Fig.2 of the paper:
+
+![](/img/YOLACT-fig2.png)
+
+The first branch (bottom, denoted "Protonet") is an FCN to produce a set of $k$ image-sized prototype masks. The masks are not for any segmentation or instance, but for everything in the image. The second branch (top, denoted "Prediction Head" and "NMS") is the object detection branch to predict a vector of *mask coefficients* for each anchor. Those that survived the NMS will have the mask coefficients applied to the linear combination of the prototype masks to produce the final instance masks.
+
+## Components
+The components of a YOLACT model, as it is used in inference, are as follows:
+
+![](/img/YOLACT-blockdiagram.png)
+
+The native resolution of the input image is 550x550 pixels. The *backbone* is a ResNet-101 (the paper also tried ResNet50 and DarkNet53), which generates feature maps C3, C4, C5. The *feature pyramid network (FPN)* generates P3, P4, P5 from the C3, C4, C5 features, and downsamples P5 to create P6 and P7. The multiscale features are used to identify objects of various sizes. Note that the stage outputs C3, C4, C5 have 512, 1024, 2048 channels, respectively, but all FPN outputs have 256 channels. The strides and sizes of FPN outputs are as follows (anchor scale will be explained later):
+
+| Level | Nominal stride | Spatial size | Anchor scale $s$ |
+| ----- | -------------- | ------------ | ---------------- |
+| P3    | 8              | 69x69        | 24               |
+| P4    | 16             | 35x35        | 48               |
+| P5    | 32             | 18x18        | 96               |
+| P6    | 64             | 9x9          | 192              |
+| P7    | 128            | 5x5          | 384              |
+
+Two parallel branches follows the FPN. The *protonet* is a FCN to produce a set of $k=32$ prototype masks of size 138x138. The FCN takes input from P3 feature (deepest in the FPN, largest, and with most robust features). It will be upsampled once to match 1/4 of the original image size to help identifying small objects. ReLU is applied to the output tensor of protonet so that the prototype mask values are non-negative but unbounded.
+
+The *prediction head* is a FCN that creates a vector of $c=81$ class scores (over 80 COCO classes), 4 box offsets, and $k=32$ mask coefficients at each anchor. The inputs are feature maps P3 to P7, of different spatial sizes, and the outputs match the same spatial size. Each spatial location produces $A=3$ anchors, of aspect ratios 1:1, 2:1, and 1:2. For an input tensor of spatial shape $H\times W$, the prediction head outputs a class score tensor of $H\times W\times cA$, a box offset tensor of $H\times W\times 4A$, and a mask coefficient tensor of $H\times W\times kA$.
+
+The mask coefficients resulted from tanh activation, to make them in $(-1, +1)$ range. The outputs are concatenated and flattened before the filtering step. The filtering output reduces the prediction from $3(69^2+36^2+18^2+9^2+5^2)=19248$ to $N=100$ candidates.
+
+The final phase of the model is the *mask assembly*. The ProtoNet output is a tensor $P$ of shape $HW\times k$ with $H=W=138$ and $k=32$. The coefficients produced by the prediction head are a tensor $C$ of shape $N\times k$. The assembled mask is a tensor $M=\sigma(PC^\top)$ of shape $HW\times N$, where $\sigma$ is the sigmoid function. The tensor $M$ produced is a probability in $(0,1)$ for each pixel.
+
+Since the mask is always in $138\times 138$ spatial size due to the prototype resolution, it will be cropped to match the predicted bounding box (i.e., set the mask to 0 for any location fully outside the bounding box). Then the cropped mask will be scaled and interpolated to the input size $550\times 550$, and thresholding (default $>0.5$) will be applied to produce a binary instance mask.
+## Fast NMS
+One key feature of YOLACT is the use of fast NMS to filter predictions.
+
+The segmentation or object detection model will have many anchors detect the same object. The non-maximum suppression (NMS) algorithm removes overlapping detections based on their RoI (bounding boxes). The ordinary NMS repeatedly selects the highest-scoring box and suppresses the overlapping boxes. The later decisions depend on earlier ones, making the process sequential.
+
+The fast NMS algorithm first sorts the boxes by score for each class, then computes the pairwise box IoU, and discards a box if it overlaps any higher-scoring candidate beyond the threshold. This algorithm allows parallelization. The result of fast NMS may not be the same as NMS: Assume three RoI $a,b,c$ with scores $a>b>c$ and strong overlap between $a,b$ and $b,c$ but little overlap between $a,c$. Fast NMS will return only $a$ while NMS will return $a,c$.
+
+The score filtering and fast NMS are applied only during inference, not during training.
+
+## Factorized Masks
+A dense mask predictor would produce many spatial outputs for every anchor. In YOLACT, 32 masks are produced and then a linear combination of them produces the instance masks. This produces much fewer outputs to make the inference less expensive.
+
+## Decoding Bounding Boxes from Prediction Head
+In feature $P_k$, let the spatial size be $H_k\times W_k$. At its spatial location $i,j$, the anchor center is defined as:
+
+$$
+x_a = \frac{i+0.5}{W_k}\cdot 550,\qquad y_a=\frac{j+0.5}{H_k}\cdot 550
+$$
+
+for the original input size at 550x550 pixels. Each anchor has different aspect ratio (1, 0.5, and 2). There is a predefined anchor scale $s$ (in pixels) for each feature level, as tabulated above. With aspect ratio W:H = $r:1$, we have
+
+$$
+w_a = s\sqrt{r},\qquad h_a=\frac{s}{\sqrt{r}}
+$$
+
+This is to preserve a consistent area of $s^2$ for all anchor box in the same level.
+
+The prediction head outputs box offsets as $(t_x,t_y,t_w,t_h)$ using SSD-style decoding, which the predicted box sizes and center are:
+
+$$
+\begin{aligned}
+w &= w_a e^{0.2t_w}, & h &= h_a e^{0.2t_h}, \\
+x &= x_a + 0.1t_xw_a, & y &= y_a + 0.1t_y h_a.
+\end{aligned}
+$$
+
+Note that this is corresponding to the model input. If the input has been resized before feeding into the model, these numbers should be scaled accordingly.
+
+## Training
+The paper trains YOLACT model on COCO dataset (train2017) and evaluated it with val2017 split. The model achieved 29.8 mask AP.
+
+Each training step is as follows:
+
+1. The image is augmented with its annotation (SSD-style photometric distortion, expand, crop, horizontal mirror, resize, and normalization)
+2. The model predicts prototype masks, class score, box offset, and mask coefficients. No score filtering and fast NMS is applied.
+3. Match anchors to groundtruth bounding boxes
+4. Compute detection losses
+5. Assemble masks for positive anchors and compare them with matched instance masks
+6. Backpropagate
+
+The key step is matching anchors to groundtruth. For each image with $G$ groundtruth objects, we construct an IoU matrix to all the $A$ anchor boxes:
+
+$$
+\text{IoU}(B_g,B_a) = \frac{\vert B_g\cap B_a\vert}{\vert B_g\cup B_a\vert}
+$$
+
+$B_a$ here are the fixed anchor boxes, not the model predicted ones. Then initially loop over all anchors and assign each a groundtruth box with the highest IoU
+
+$$
+g^\ast(a) = \arg \max_g \textrm{IoU}(B_g,B_a)
+$$
+
+This does not guarantee any groundtruth box will be assigned to an anchor, nor the assignment is unique. Then we iteratively find the highest IoU pair to reserve the anchor to a groundtruth box, remove this pair from consideration, and recompute the assignment above until all pairing completed.
+
+Then the remaining anchors are classified as positive if the best IoU $\ge 0.5$, as negative (background) if best IoU $\ge 0.4$, or ignored otherwise. The ignored anchors are removed from loss calculation. Positive anchors are matched to the target during training with a different box offset and should predict the mask. Background anchors train on classification only. We select 3 negatives per positive, picking the most difficult ones (i.e., least background probability predicted by the current model).
+
+It is intentional to have multiple prediction for an object during training. During inference, the duplicates will be removed by NMS.
+
+The loss function used is:
+
+$$
+L= L_{\text{cls}} +1.5L_{\text{box}} +6.125L_{\text{mask}} +L_{\text{semantic}}.
+$$
+
+where:
+- $L_\text{cls}$ is the classification loss, covering foreground categories and background, using cross-entropy metric on the score logits. $L_\text{cls}$ adds all positive and hard negative anchors (usually 3x that of positive), then divided by the number of positive anchors.
+- $L_\text{box}$ is the box regression loss over all positive anchors, using summed smoothed L1 metric over each of $t_x,t_y,t_w,t_h$ produced by the model. The groundtruth box $(x,y,w,h)$ are first converted to the offset equivalent $(t_x^\ast, t_y^\ast, t_w^\ast, t_h^\ast)$. $L_\text{box}$ computes the average over all anchors considered.
+- $L_\text{mask}$ is the instance mask loss average over all positive anchors. It is based on the $138\times 138$ masks of continuous probabilities (after linear combination, sigmoid, and cropping). The groundtruth mask also downsampled to match this size. Then BCE is computed for each pixel *in the groundtruth bounding box* and then averaged for each anchor. The groundtruth bounding box helps to train the mask not to miss any part of the target object. The BCE over all positive anchors are further averaged to become $L_\text{mask}$.
+- $L_\text{semantic}$ is the auxiliary semantic loss. It is to help the main instance segmentation task by training the FPN to recognize the object category at each location. It is from a separate branch after the FPN that only used during training but removed during inference. It applies a 1x1 convolution and sigmoid (not softmax) to P3 output to produce the 80 semantic category probabilities. Then among all objects in the image of the same category, the union of the masks will be downsampled to the P3 spatial size and apply the BCE loss to each category at each location. The sum of all BCE losses are divided over all spatial locations to produce $L_\text{semantic}$.
+
+The coefficients used are suggested by the paper to assign different weights to different loss components. Also note that the output from protonet is not used explicitly in the loss. The final mask helps training the protonet.
+
+The training recipes is as follows:
+- Initialization: Pretrained ResNet-101
+- Input size: 550x550
+- Batch size: 8
+- Optimizer: SGD with momentum 0.9
+- Weight decay: $5\times 10^{-4}$
+- Initial learning rate: 500-iteration warmup from $10^{-4}$ until $10^{-3}$
+- Learning rate reduction: Divide by 10 at 280K, 600K, 700K, and 750K
+- Training duration: 800K iterations on COCO train2017
+
+## Evaluation
+The paper reported the mask AP of YOLACT-550 with ResNet-101-FPN at 29.8, while Mask R-CNN with ResNet-101-FPN at 35.7. However, the Mask R-CNN model can run at 8.6 FPS but YOLACT model can run at 33.5 FPS.
+
+Mask AP is calculated as follows: First we compute the pixel-wise IoU between the predicted binary mask and the groundtruth binary mask:
+
+$$
+\text{IoU}(M_\text{pred},M_\text{gt}) = \frac{\vert M_\text{pred}\cap M_\text{gt}\vert}{\vert M_\text{pred}\cup M_\text{gt}\vert}
+$$
+
+Among the model's prediction from each input, sort the class confidence in descending order. Then for each of the 80 COCO category, we evaluate at IoU threshold $t$:
+- A prediction matching a mask of correct category with IoU $\ge t$ is a *true positive (TP)*
+- An unmatched prediction is a *false positive (FP)*
+- Second detection of an already-matched instance is also a FP
+- Undetected groundtruth reduces recall
+
+Based on the sorted prediction, we compute $\text{TP}(k)$ as the number of TP up to rank $k$ inclusive, so as $\text{FP}(k)$ as the number of FP. Then we can find the cumulative precision and recall as:
+
+$$
+p=\text{Precision}(k)=\frac{\text{TP}(k)}{\text{TP}(k)+\text{FP}(k)},\quad r=\text{Recall}(k)=\frac{\text{TP}(k)}{N_\text{gt}}
+$$
+
+And then define the interpolated precision
+
+$$
+p_\text{int}(r) = \max_{r'\ge r} p(r')
+$$
+
+where $p(r')$ means the corresponding precision $p$ when recall is $r'$. Note that this is dependent on a particular class $c$ and IoU threshold $t$. Then we have the AP defined:
+
+$$
+\text{AP}(c,t) = \frac{1}{101}\sum_{r\in\{0,0.01,\cdots,0.99,1\}} p_\text{int}(r) \approx \int_0^1 p_\text{int}(r)dr
+$$
+
+and then with 10 mask IoU thresholds $T=\{0.50, 0.55, \dots, 0.95\}$ and the set of 80 COCO classes $C$,
+
+$$
+\text{MaskAP} = \frac{1}{\vert C\vert\times \vert T\vert}\sum_{c\in C}\sum_{t\in T} AP(c,t)
+$$
+
+We can also define metrics Mask AP50 for only $t=0.50$ and Mask AP75 for only $t=0.75$.
+
+## PyTorch Implementation
+
+Firstly, let's define a data class to parameterize the model configuration:
+```python
+@dataclass(frozen=True)
+class YOLACTConfig:
+    """Model settings, with one base anchor size in input pixels per FPN level.
+
+    num_classes counts foreground classes. The prediction head adds a background class.
+    """
+
+    # Model and anchors
+    num_classes: int = 80
+    fpn_out_channels: int = 256
+    num_prototypes: int = 32
+    anchor_sizes: tuple[float, ...] = (24, 48, 96, 192, 384)
+
+    # Training targets and losses
+    positive_iou_threshold: float = 0.5
+    negative_iou_threshold: float = 0.4
+    crowd_overlap_threshold: float = 0.7
+    negative_positive_ratio: int = 3
+    masks_to_train: int = 100
+    box_loss_weight: float = 1.5
+    mask_loss_weight: float = 6.125
+    semantic_loss_weight: float = 1.0
+
+    # Inference
+    score_threshold: float = 0.05
+    nms_threshold: float = 0.5
+    nms_top_k: int = 200  # Per class
+    max_detections: int = 100
+```
+
+These training and inference parameters affect the model behavior, separate from the training recipes.
+
+The backbone and feature pyramid network are simple:
+```python
+from torchvision.models import resnet101
+
+class YOLACTBackbone(nn.Module):
+    """Extract the C3, C4, and C5 features from ResNet-101."""
+
+    def __init__(self):
+        super().__init__()
+        resnet = resnet101(weights=None)
+        self.conv1 = resnet.conv1
+        self.bn1 = resnet.bn1
+        self.relu = resnet.relu
+        self.maxpool = resnet.maxpool
+        self.layers = nn.ModuleList([resnet.layer1, resnet.layer2, resnet.layer3, resnet.layer4])
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
+        x = self.layers[0](x)
+        features = []
+        for stage in self.layers[1:]:
+            x = stage(x)
+            features.append(x)
+        return features
+
+class YOLACTFPN(nn.Module):
+    """Bilinear top-down fusion followed by two learned downsampling steps."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        # lateral layers: 1x1 conv to project C3-C5 to exactly 256 channels
+        self.lat_layers = nn.ModuleList([nn.Conv2d(c, channels, 1) for c in (2048, 1024, 512)])
+        # prediction layers: 3x3 conv applied after top-down fusion
+        self.pred_layers = nn.ModuleList(
+            [nn.Conv2d(channels, channels, 3, padding=1) for _ in range(3)]
+        )
+        # downsample layers: 3x3 conv with stride 2 to produce P6 and P7 from P5
+        self.downsample_layers = nn.ModuleList(
+            [nn.Conv2d(channels, channels, 3, stride=2, padding=1) for _ in range(2)]
+        )
+
+    def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+        c3, c4, c5 = features
+        # project C3-C5 to same number of channels (256) and apply top-down fusion
+        p5 = self.lat_layers[0](c5)
+        p4 = self.lat_layers[1](c4) + F.interpolate(
+            p5, size=c4.shape[-2:], mode="bilinear", align_corners=False
+        )
+        p3 = self.lat_layers[2](c3) + F.interpolate(
+            p4, size=c3.shape[-2:], mode="bilinear", align_corners=False
+        )
+        # Create P3 to P5 by Conv+ReLU
+        p5 = self.pred_layers[0](p5).relu()
+        p4 = self.pred_layers[1](p4).relu()
+        p3 = self.pred_layers[2](p3).relu()
+        pyramid = [p3, p4, p5]
+        # Create P6 and P7 by downsampling P5
+        for layer in self.downsample_layers:
+            pyramid.append(layer(pyramid[-1]))
+        return pyramid
+```
+
+For each of P3 to P7, it will be applied to the prediction head in parallel:
+```python
+class PredictionHead(nn.Module):
+    """Predict SSD offsets, class logits, and tanh mask coefficients at each anchor."""
+
+    def __init__(self, channels: int, anchors: int, classes: int, prototypes: int):
+        super().__init__()
+        self.num_classes = classes
+        self.num_prototypes = prototypes
+        self.upfeature = nn.Sequential(nn.Conv2d(channels, channels, 3, padding=1), nn.ReLU())
+        self.bbox_layer = nn.Conv2d(channels, anchors * 4, 3, padding=1)
+        self.conf_layer = nn.Conv2d(channels, anchors * classes, 3, padding=1)
+        self.mask_layer = nn.Conv2d(channels, anchors * prototypes, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.upfeature(x)
+        batch_size = x.shape[0]
+        box_offsets = self.bbox_layer(x).permute(0, 2, 3, 1).reshape(batch_size, -1, 4)
+        class_logits = (
+            self.conf_layer(x).permute(0, 2, 3, 1).reshape(batch_size, -1, self.num_classes)
+        )
+        coefficients = (
+            self.mask_layer(x).permute(0, 2, 3, 1).reshape(batch_size, -1, self.num_prototypes)
+        )
+        return box_offsets, class_logits, coefficients.tanh()
+```
+
+Here is the set-up of the YOLACT model, where the ProtoNet is defined as a sequential module:
+```python
+class YOLACT(nn.Module):
+    def __init__(self, config: YOLACTConfig):
+        super().__init__()
+        self.config = config
+        channels = config.fpn_out_channels
+
+        # ResNet produces C3-C5, and the FPN builds P3-P7 for dense prediction.
+        self.backbone = YOLACTBackbone()
+        self.fpn = YOLACTFPN(channels)
+
+        # ProtoNet upsamples P3 by 2x and produces a mask basis shared by all instances.
+        self.proto_net = nn.Sequential(
+            nn.Conv2d(channels, channels, 3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(channels, channels, 3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(channels, channels, 3, padding=1),
+            nn.ReLU(),
+            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
+            nn.ReLU(),
+            nn.Conv2d(channels, channels, 3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(channels, config.num_prototypes, 1),
+        )
+
+        # Use the paper's width-to-height ratios. The reciprocal height multiplier
+        # keeps all three anchors at a level the same area.
+        aspect_ratios = (1.0, 0.5, 2.0)
+        anchor_sizes = [
+            [(size * ratio**0.5, size / ratio**0.5) for ratio in aspect_ratios]
+            for size in config.anchor_sizes
+        ]
+        self.register_buffer("anchor_sizes", torch.tensor(anchor_sizes), persistent=False)
+
+        # One prediction head shares weights across P3-P7 and predicts box offsets,
+        # class logits, and one vector of prototype coefficients per anchor.
+        self.prediction_head = PredictionHead(
+            channels, len(anchor_sizes[0]), config.num_classes + 1, config.num_prototypes
+        )
+
+        # The semantic head provides auxiliary supervision during training.
+        self.semantic_seg_conv = nn.Conv2d(channels, config.num_classes, 1)
+
+    def forward(
+        self,
+        images: torch.Tensor | ImageList,
+        gt_instances: list[Instances] | None = None,
+    ) -> dict[str, torch.Tensor] | list[Instances]:
+        """Run YOLACT on normalized RGB images.
+
+        Pass an NCHW tensor for a batch of equal-sized images or an ImageList
+        that records each image's size before padding. Training requires one
+        groundtruth Instances per image and returns a dictionary of losses.
+        Evaluation returns one prediction Instances per image. Images and
+        targets must already be on the model's device.
+        """
+        if isinstance(images, ImageList):
+            tensor, image_sizes = images.tensor, images.image_sizes
+        else:
+            tensor = images
+            image_sizes = [tuple(tensor.shape[-2:])] * len(tensor)
+
+        predictions = self.forward_raw(tensor)
+        canvas = tuple(tensor.shape[-2:])
+        if self.training:
+            return self._losses(predictions, gt_instances, image_sizes, canvas)
+        return self._inference(predictions, image_sizes, canvas)
+...
+```
+You don't see the NMS and mask assembly defined as modules because they are not trainable components, but static operations. The code for handling input image tensor to the various output tensors are as follows:
+```python
+class YOLACT(nn.Module):
+    ...
+    def _make_anchors(
+        self, pyramid: list[torch.Tensor], image_size: tuple[int, int]
+    ) -> torch.Tensor:
+        """Build the anchor boxes shared by all images in the batch.
+
+        Place three anchors with width-to-height ratios of 1, 1/2, and 2 at
+        the center of every cell in P3 through P7.
+        Divide center coordinates by the feature grid width and height, and
+        divide anchor sizes in pixels by the input canvas width and height.
+
+        Return a tensor of shape (total_anchors, 4) in normalized CXCYWH order.
+        Within each pyramid level, visit cells in row-major order and put the
+        three anchors for each cell together to match the prediction head.
+        """
+        height, width = image_size
+        anchors = []
+        for feature, sizes in zip(pyramid, self.anchor_sizes):
+            grid_h, grid_w = feature.shape[-2:]
+            rows = (torch.arange(grid_h, device=feature.device, dtype=torch.float32) + 0.5) / grid_h
+            cols = (torch.arange(grid_w, device=feature.device, dtype=torch.float32) + 0.5) / grid_w
+            y, x = torch.meshgrid(rows, cols, indexing="ij")
+            centers = torch.stack((x, y), dim=-1).reshape(-1, 1, 2)
+            sizes = sizes.float() / sizes.new_tensor((width, height), dtype=torch.float32)
+            anchors.append(
+                # torch.cat() creates (N,3,4) tensor, then reshapes to (N*3, 4)
+                torch.cat(
+                    (   # new view to repeat tensors after expansion
+                        centers.expand(-1, len(sizes), -1),
+                        sizes.expand(len(centers), -1, -1),
+                    ),
+                    dim=-1,
+                ).reshape(-1, 4)
+            )
+        return torch.cat(anchors)
+
+    def forward_raw(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Run the network through dense predictions, before matching or Fast NMS.
+
+        loc, conf, and mask contain box offsets, class logits (confidences), and mask
+        coefficients in batch-major, anchor-major order. priors contains normalized
+        CXCYWH anchors shared across images, and proto has shape (batch, prototypes,
+        height, width).  Training also returns segm, the auxiliary semantic logits.
+        """
+        pyramid = self.fpn(self.backbone(images))
+        box_offsets, class_logits, coefficients = zip(
+            *(self.prediction_head(level) for level in pyramid)
+        )
+        # Concatenate per-anchor predictions across levels. Prototypes come from P3 alone.
+        outputs = {
+            "loc": torch.cat(box_offsets, dim=1),
+            "conf": torch.cat(class_logits, dim=1),
+            "mask": torch.cat(coefficients, dim=1),
+            "priors": self._make_anchors(pyramid, images.shape[-2:]),
+            "proto": self.proto_net(pyramid[0]).relu(),
+        }
+        # Semantic segmentation head only used in training
+        if self.training:
+            outputs["segm"] = self.semantic_seg_conv(pyramid[0])
+        return outputs
+```
+The input image tensor produces P3 to P7 feature tensors from the backbone and FPN. Then each of them will be passed to the prediction head to create the box offset, class logits, and mask coefficients. The P3 feature will also be applied to the ProtoNet to create prototype masks. During training, P3 will also applied to a 1x1 conv semantic head. There are "priors" (i.e., the $(x,y,w,h)$ anchor boxes at each spatial location) generated from `self._make_anchors()`, but it only takes into account the shapes of features P3 to P7 to calculate the anchor centers and box shapes.
+
+The heaviest code in training is the loss calculation:
+```python
+from detectron2.structures import Boxes, ImageList, Instances, PolygonMasks
+
+class YOLACT(nn.Module):
+    ...
+   def _losses(
+        self,
+        predictions: dict[str, torch.Tensor],
+        targets: list[Instances],
+        image_sizes: list[tuple[int, int]],
+        canvas: tuple[int, int],
+    ) -> dict[str, torch.Tensor]:
+        """Compute the box, classification, instance mask, and semantic losses.
+
+        Match the anchors from forward_raw() to ground-truth boxes, then use
+        positive matches for box regression and prototype-mask supervision.
+        Classification also uses mined hard negatives. The auxiliary semantic
+        target combines instance masks by class.
+
+        image_sizes gives the unpadded height and width of each image. canvas
+        gives the common padded height and width in the input batch.
+        """
+        anchors = predictions["priors"]
+        height, width = canvas
+        scale = anchors.new_tensor((width, height, width, height))
+        # Keep every head in the graph even when the batch has no positive anchors.
+        box_loss = predictions["loc"].float().sum() * 0
+        conf_loss = predictions["conf"].float().sum() * 0
+        mask_loss = predictions["proto"].float().sum() * 0 + predictions["mask"].float().sum() * 0
+        semantic_loss = predictions["segm"].float().sum() * 0
+        total_positive = 0
+
+        for image_index, (instances, (image_h, image_w)) in enumerate(zip(targets, image_sizes)):
+            # 1. Normalize groundtruth boxes and match valid anchors to objects.
+            # Crowd boxes in groundtruth are ignored for matching anchors.
+            if instances.image_size != (image_h, image_w):
+                raise ValueError("Groundtruth image_size must match the unpadded image size.")
+            boxes = anchors.new_empty((0, 4))
+            classes = torch.empty(0, dtype=torch.long, device=anchors.device)
+            is_crowd = torch.zeros(len(instances), dtype=torch.bool, device=anchors.device)
+            if len(instances):
+                boxes = instances.gt_boxes.tensor / scale
+                classes = instances.gt_classes.long()
+                if instances.has("gt_iscrowd"):
+                    is_crowd = instances.gt_iscrowd.bool()
+            foreground = ((boxes[:, 2:] > boxes[:, :2]).all(dim=1)) & ~is_crowd
+            foreground_boxes = boxes[foreground]
+            foreground_classes = classes[foreground]
+            # Exclude padded cells when matching anchors in variable-size batches.
+            valid = (anchors[:, 0] < image_w / width) & (anchors[:, 1] < image_h / height)
+            labels, matches = _match_anchors(
+                anchors, foreground_boxes, foreground_classes, boxes[is_crowd], valid, self.config
+            )
+            positive = (labels > 0).nonzero(as_tuple=True)[0]
+            positive_count = len(positive)
+            total_positive += positive_count
+
+            # 2. Compute classification loss from positives and mined hard negatives.
+            conf_loss = conf_loss + _classification_loss(
+                predictions["conf"][image_index],
+                labels,
+                positive_count,
+                self.config.negative_positive_ratio,
+            )
+
+            # 3. Build a semantic target by merging instance masks of the same class.
+            if foreground.any():
+                # extract the foreground masks and pad to the canvas size
+                masks = instances.gt_masks
+                if isinstance(masks, BitMasks):
+                    masks = masks.tensor
+                masks = F.pad(masks[foreground].float(), (0, width - image_w, 0, height - image_h))
+            else:
+                masks = anchors.new_empty((0, height, width))
+            # collect logits from the semantic segmentation head, resize the foreground masks to
+            # the logits size, then use scatter_reduce_ to merge masks of the same class.
+            semantic_logits = predictions["segm"][image_index].float()  # shape (C, H, W)
+            semantic_masks = _resize_masks(masks, semantic_logits.shape[-2:]).gt(0.5).float()
+            semantic_target = torch.zeros_like(semantic_logits)
+            class_indices = foreground_classes[:, None, None].expand_as(semantic_masks)
+            semantic_target.scatter_reduce_(0, class_indices, semantic_masks, reduce="amax")
+            semantic_area = semantic_logits.shape[-2] * semantic_logits.shape[-1]  # area of P3
+            semantic_loss = (
+                semantic_loss
+                + F.binary_cross_entropy_with_logits(
+                    semantic_logits, semantic_target, reduction="sum"
+                )
+                / semantic_area
+            )
+
+            # 4. Compute box regression loss for every positive anchor.
+            if positive_count == 0:
+                continue
+            matched_boxes = foreground_boxes[matches[positive]]
+            box_loss = box_loss + F.smooth_l1_loss(
+                predictions["loc"][image_index, positive].float(),
+                _encode_boxes(matched_boxes, anchors[positive]),
+                reduction="sum",
+            )
+
+            # 5. Compute instance mask loss from prototypes and sampled positive anchors.
+            if positive_count > self.config.masks_to_train:
+                # sample a subset of positive anchors if there are too many
+                sample = torch.randperm(positive_count, device=anchors.device)
+                sample = sample[: self.config.masks_to_train]
+                positive, matched_boxes = positive[sample], matched_boxes[sample]
+            # Form mask logits as weighted sums of prototypes and supervise inside the GT box.
+            proto = predictions["proto"][image_index]
+            coefficients = predictions["mask"][image_index, positive]
+            target_masks = _resize_masks(masks, proto.shape[-2:])[matches[positive]].gt(0.5).float()
+            mask_logits = (coefficients @ proto.flatten(1)).reshape_as(target_masks).float()
+            crop = _crop_region(mask_logits, matched_boxes)
+            pixel_loss = F.binary_cross_entropy_with_logits(
+                mask_logits, target_masks, reduction="none"
+            )
+            box_area = (matched_boxes[:, 2:] - matched_boxes[:, :2]).prod(dim=1)
+            proto_area = proto.shape[-2] * proto.shape[-1]
+            instance_loss = (pixel_loss * crop).sum(dim=(-2, -1)) / (
+                box_area * proto_area
+            ).clamp_min(1)
+            # Scale the sampled mask loss back to the count used by the batch normalizer.
+            mask_loss = mask_loss + instance_loss.sum() * (positive_count / len(positive))
+
+        normalizer = max(1, total_positive)
+        losses = {
+            "loss_box_reg": self.config.box_loss_weight * box_loss / normalizer,
+            "loss_cls": conf_loss / normalizer,
+            "loss_mask": self.config.mask_loss_weight * mask_loss / normalizer,
+            "loss_semantic": self.config.semantic_loss_weight * semantic_loss / len(targets),
+        }
+        return losses
+```
+The main code in loss calculation is in the for-loop. Each iteration compares one image with the groundtruth instances (`targets`). It first converts the $(x_1,y_1,x_2,y_2)$ groundtruth bounding box to a scaled version in $[0,1]$. It also identify the valid boxes and set to `foreground`, ignoring the crowd instances and non-positive box dimensions (there are 2 zero-height boxes in COCO 2017).
+
+Then anchors are matched to groundtruths, and the number of positives is counted. Afterwards, classification loss, semantic loss, box regression loss, and instance mask loss are computed and accumulated.
+
+Matching anchors to groundtruth is done by the following function:
+```python
+from torchvision.ops import box_convert, box_iou
+
+@torch.no_grad()
+def _match_anchors(
+    anchors: torch.Tensor,
+    boxes: torch.Tensor,
+    classes: torch.Tensor,
+    crowds: torch.Tensor,
+    valid: torch.Tensor,
+    config: YOLACTConfig,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assign foreground, background (0), and ignored (-1) classification targets."""
+    anchor_boxes = box_convert(anchors, "cxcywh", "xyxy")
+    labels = torch.zeros_like(valid, dtype=torch.long)
+    matches = torch.zeros_like(labels)
+    if len(boxes) and valid.any():
+        overlaps = box_iou(boxes, anchor_boxes).masked_fill(~valid, -1)
+        best_iou, matches = overlaps.max(dim=0)
+        # Give each GT its best available anchor, prioritizing the highest overlap.
+        for _ in range(min(len(boxes), int(valid.sum()))):
+            best_per_gt, best_anchor_per_gt = overlaps.max(dim=1)
+            gt = best_per_gt.argmax()
+            anchor = best_anchor_per_gt[gt]
+            best_iou[anchor] = 2
+            matches[anchor] = gt
+            overlaps[gt, :] = -1
+            overlaps[:, anchor] = -1
+        labels = classes[matches] + 1
+        labels[best_iou < config.positive_iou_threshold] = -1
+        labels[best_iou < config.negative_iou_threshold] = 0
+
+    if len(crowds):
+        # COCO crowd overlap is intersection divided by anchor area.
+        top_left = torch.maximum(anchor_boxes[:, None, :2], crowds[None, :, :2])
+        bottom_right = torch.minimum(anchor_boxes[:, None, 2:], crowds[None, :, 2:])
+        intersection = (bottom_right - top_left).clamp_min(0).prod(dim=-1)
+        overlap = intersection / anchors[:, 2:].prod(dim=-1, keepdim=True)
+        labels[(labels <= 0) & (overlap.amax(dim=1) > config.crowd_overlap_threshold)] = -1
+    labels[~valid] = -1
+    return labels, matches
+```
+The pairwise IoU matrix is computed by `box_iou()` and assigned to `overlaps`. Then the best match will be assigned, then the corresponding rows and columns are erased in `overlaps`.
+
+The classification loss is computed as follows:
+```python
+def _classification_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    positive_count: int,
+    negative_positive_ratio: int,
+) -> torch.Tensor:
+    """Mine hard negatives by background cross entropy."""
+    negatives = (labels == 0).nonzero(as_tuple=True)[0]
+    # Keep a small negative sample on images with no objects.
+    count = min(len(negatives), negative_positive_ratio * max(1, positive_count))
+    with torch.no_grad():
+        log_prob = logits[negatives].float().log_softmax(dim=1)
+        selected = negatives[(-log_prob[:, 0]).topk(count).indices]
+    keep = torch.cat(((labels > 0).nonzero(as_tuple=True)[0], selected))
+    return F.cross_entropy(logits[keep].float(), labels[keep], reduction="sum")
+```
+It uses cross entropy on selected class logits. The hard negatives are selected using `min()` and `topk()`.
+
+Semantic loss is computed as follows: The semantic head takes P3 and outputs a tensor `semantic_logits` of shape $(C,H,W)$ for $H=W=69$ in P3. The groundtruth masks then resized to match those of P3, and those of the same classes are combined to `semantic_target`. These tensors are then compared using binary cross-entropy, summed over all classes and averaged over the P3 area. The resize function is as follows:
+```python
+def _resize_masks(masks: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """Bilinearly resize a stack of full-image masks."""
+    if len(masks) == 0:
+        return masks.new_empty((0, *size))
+    return F.interpolate(masks[:, None], size=size, mode="bilinear", align_corners=False)[:, 0]
+```
+
+Box regression is simple: It just use a smoothed L1 metric. But since the prediction output is a $(t_x,t_y,t_w,t_h)$ tuple but the groundtruth box is $(x_1,y_1,x_2,y_2)$, the groundtruth data is encoded to match the output format:
+```python
+# SSD box regression variances for center offsets and log size ratios.
+_CENTER_VARIANCE = 0.1
+_SIZE_VARIANCE = 0.2
+
+def _encode_boxes(boxes: torch.Tensor, anchors: torch.Tensor) -> torch.Tensor:
+    """Encode normalized XYXY target boxes relative to normalized CXCYWH anchors."""
+    centers, sizes = box_convert(boxes, "xyxy", "cxcywh").split(2, dim=-1)
+    return torch.cat(
+        (
+            (centers - anchors[:, :2]) / (_CENTER_VARIANCE * anchors[:, 2:]),
+            (sizes / anchors[:, 2:]).log() / _SIZE_VARIANCE,
+        ),
+        dim=-1,
+    )
+```
+
+The instance mask loss is computed as follows: The prototype masks and the mask coefficients are used to assemble the target mask logits (before sigmoid). The groundtruth masks are resized to match the prototype mask size. The target masks are further cropped to the groundtruth boxes, using the function below; then each mask pixel loss is compared using binary cross-entropy. The sigmoid function for the mask is implicitly handled by the cross-entropy function in the code above. The actual mask instance loss is the average pixel loss over the box area.
+```python
+def _crop_region(logits: torch.Tensor, boxes: torch.Tensor, padding: int = 1) -> torch.Tensor:
+    """Return a boolean crop window per mask. Boxes are normalized XYXY."""
+    height, width = logits.shape[-2:]
+    x1, y1, x2, y2 = (boxes * boxes.new_tensor((width, height, width, height))).unbind(1)
+    x = torch.arange(width, device=boxes.device)
+    y = torch.arange(height, device=boxes.device)
+    cols = (x >= x1[:, None] - padding) & (x < x2[:, None] + padding)
+    rows = (y >= y1[:, None] - padding) & (y < y2[:, None] + padding)
+    return rows[:, :, None] & cols[:, None, :]
+```
+
+When the model is used for inference, you use the following code instead to produce the instances:
+```python
+from detectron2.structures import BitMasks, Boxes, ImageList, Instances
+
+class YOLACT(nn.Module):
+    ...
+
+    def _inference(
+        self,
+        predictions: dict[str, torch.Tensor],
+        image_sizes: list[tuple[int, int]],
+        canvas: tuple[int, int],
+    ) -> list[Instances]:
+        """Turn the dense outputs of forward_raw() into per-image detections.
+
+        Decode box offsets, filter candidates by confidence, and apply per-class
+        Fast NMS. Combine prototypes with the surviving mask coefficients and
+        crop each mask to its decoded box.
+
+        canvas is the padded batch size in pixels. The returned Instances use
+        each unpadded image size from image_sizes, with XYXY pixel boxes, class
+        IDs, confidence scores, and full-image boolean masks.
+        """
+        anchors = predictions["priors"]
+        height, width = canvas
+        scale = anchors.new_tensor((width, height, width, height))
+        # Softmax includes background at index zero. Fast NMS uses foreground scores.
+        all_scores = predictions["conf"].float().softmax(dim=-1)[..., 1:]
+        results = []
+        for image_index, (image_h, image_w) in enumerate(image_sizes):
+            # Find the candidate anchors: In the image and class score above threshold
+            # then decode the bounding box to (XYXY) in pixel coordinates.
+            class_scores = all_scores[image_index]   # shape (N, C)
+            eligible = (anchors[:, 0] < image_w / width) & (anchors[:, 1] < image_h / height)
+            eligible &= class_scores.amax(dim=1) > self.config.score_threshold
+            candidate_indices = eligible.nonzero(as_tuple=True)[0]  # 1D, indices of anchors
+            decoded_boxes = _decode_boxes(
+                predictions["loc"][image_index, candidate_indices].float(),
+                anchors[candidate_indices],
+            )
+            pixel_boxes = decoded_boxes * scale  # from fractions of canvas to pixel coordinates
+            # Adjust the boxes to within the image boundaries.
+            bounds = scale.new_tensor((image_w, image_h, image_w, image_h))
+            clipped_boxes = pixel_boxes.clamp_min(0).minimum(bounds)
+            # Drop non-finite and off-image boxes before they can suppress valid detections.
+            valid = decoded_boxes.isfinite().all(dim=1) & (
+                (clipped_boxes[:, 2:] - clipped_boxes[:, :2]) > 0
+            ).all(dim=1)
+            candidate_indices = candidate_indices[valid]
+            decoded_boxes = decoded_boxes[valid]
+            clipped_boxes = clipped_boxes[valid]
+
+            # Run per-class Fast NMS before assembling masks for the surviving detections.
+            keep, classes, scores = _fast_nms(
+                decoded_boxes, class_scores[candidate_indices], self.config
+            )
+            coefficients = predictions["mask"][image_index, candidate_indices[keep]]
+            proto = predictions["proto"][image_index]
+            mask_logits = (
+                (coefficients @ proto.flatten(1)).reshape(len(keep), *proto.shape[-2:]).float()
+            )
+            # Crop in prototype coordinates using the decoded box, then upsample below.
+            masks = mask_logits.sigmoid() * _crop_region(mask_logits, decoded_boxes[keep])
+            result = Instances(
+                (image_h, image_w),
+                pred_boxes=Boxes(clipped_boxes[keep]),
+                pred_classes=classes,
+                scores=scores,
+            )
+            # Return only the unpadded part of each full-image mask.
+            result.pred_masks = _resize_masks(masks, canvas)[:, :image_h, :image_w].gt(0.5)
+            results.append(result)
+        return results
+```
+This follows the output of `forward_raw()`, that takes the computed anchors and match to the predicted boxes and confidence score. Only the valid boxes (not in padding) and with above-threshold confidences are picked. Then fast NMS is run to filter these candidates, then the prototype masks are combined, activated with sigmoid, cropped to the predicted box, and resized to the canvas size to form the output masks. The corresponding predicted boxes, the class scores, and the predicted class are also provided in the `Instances` object.
+
+The functions to decode the output box $(t_x,t_y,t_w,t_h)$ to normalized $(x_1,y_1,x_2,y_2)$ coordinates and the fast NMS are as follows:
+```python
+from torchvision.ops import box_convert, box_iou
+
+def _decode_boxes(offsets: torch.Tensor, anchors: torch.Tensor) -> torch.Tensor:
+    """Decode offsets into normalized XYXY boxes using normalized CXCYWH anchors."""
+    centers = anchors[:, :2] + _CENTER_VARIANCE * offsets[:, :2] * anchors[:, 2:]
+    sizes = (_SIZE_VARIANCE * offsets[:, 2:]).exp() * anchors[:, 2:]
+    return box_convert(torch.cat((centers, sizes), dim=-1), "cxcywh", "xyxy")
+    
+def _fast_nms(
+    boxes: torch.Tensor,
+    scores: torch.Tensor,
+    config: YOLACTConfig,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return anchor indices, classes and scores after per-class Fast NMS."""
+    # top_scores is a float tensor of shape (C, K) for K top scores to keep
+    # indices is an integer tensor of same shape
+    top_scores, indices = scores.T.topk(min(config.nms_top_k, len(scores)), dim=1)
+    if indices.numel() == 0:
+        empty = indices.flatten()
+        return empty, empty, top_scores.flatten()
+
+    candidates = boxes[indices]   # shape (N, K, 4), the selected boxes to run NMS on
+    # Compute IoU separately for each class's top-scoring boxes.
+    # both top_left and bottom_right are shape (N, K, K, 2), then intersection of
+    # shape (N, K, K) finds the intersection area
+    top_left = torch.maximum(candidates[:, :, None, :2], candidates[:, None, :, :2])
+    bottom_right = torch.minimum(candidates[:, :, None, 2:], candidates[:, None, :, 2:])
+    intersection = (bottom_right - top_left).clamp_min(0).prod(dim=-1)
+    area = (candidates[..., 2:] - candidates[..., :2]).prod(dim=-1)
+    union = area[:, :, None] + area[:, None, :] - intersection
+    # Each candidate is compared with all higher-ranked boxes, even suppressed ones.
+    # keep of shape (C, K) finds the box that the overlap is low and the score is high
+    # then the offset that survives the NMS is provided by `order`
+    iou = (intersection / union.clamp_min(torch.finfo(union.dtype).tiny)).triu(diagonal=1)
+    keep = (iou.amax(dim=1) <= config.nms_threshold) & (top_scores > config.score_threshold)
+    classes, positions = keep.nonzero(as_tuple=True)
+    selected_scores = top_scores[classes, positions]
+    order = selected_scores.argsort(descending=True)[: config.max_detections]
+    return indices[classes, positions][order], classes[order], selected_scores[order]
+```

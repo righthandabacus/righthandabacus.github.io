@@ -44,6 +44,9 @@ People asked me to give presentations and talks often. Below are some of my mate
   * [Network Security Fundamental](/img/0604-netsec.pdf)
     A handout for the talk invited by the IE Society on April 10, 2006. This is
     to introduce the origins of network security flaws to the undergraduates.
+  * [Pythonic API with cuDNN as an example](/img/pycon2026-pythonic_api.pdf)
+    Talk given in PyCon HK 2026. About my opinion that Python binding is not the
+    same thing as Python API if you are writing a library.
 
 ## Research topics
   * [Network Fairness of Heterogeneous Application](/img/2005-hetero.pdf)
